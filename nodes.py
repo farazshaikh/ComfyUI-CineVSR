@@ -259,7 +259,7 @@ def _upscale_video_flashvsr_plus(
                     break
                 chunk_rgb8 = np.stack(buf, axis=0)
                 req = InferenceRequest(
-                    input_path=None,
+                    input_path=str(src_path),
                     output_path=None,
                     height=out_h,
                     width=out_w,
