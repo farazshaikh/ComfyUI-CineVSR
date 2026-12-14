@@ -1,0 +1,5 @@
+opencv-python-headless
+numpy
+# Optional backends:
+# nvidia-vfx>=0.2.0.0
+# OpenImagingLab/FlashVSR_Plus (see README.md)
