@@ -153,7 +153,7 @@ def _get_flashvsr_pipeline(
     mode: str,
     attn_kernel: str,
     color_fix: bool,
-    decode_every: int,
+    decode_every: str,
     cache_offload_mode: str,
     seed: int,
 ):
@@ -162,7 +162,14 @@ def _get_flashvsr_pipeline(
     from inference import build_inference_pipeline
     from inference.presets import model_paths_for_mode, stream_config_for_mode
 
-    key = (mode, attn_kernel, bool(color_fix), int(decode_every), cache_offload_mode, int(seed))
+    # On 32GB+ GPUs, Turbo fits completely in VRAM with zero CPU KV offload
+    effective_offload = cache_offload_mode
+    if effective_offload == "auto" and mode == "turbo" and torch.cuda.is_available():
+        total_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        if total_gib >= 30.0:
+            effective_offload = "never"
+
+    key = (mode, attn_kernel, bool(color_fix), str(decode_every), effective_offload, int(seed))
     pipe = _FLASHVSR_CACHE.get(key)
     if pipe is None:
         _clear_flashvsr_cache()
@@ -173,10 +180,10 @@ def _get_flashvsr_pipeline(
             mode,
             device="cuda:0",
             seed=int(seed),
-            decode_every=str(int(decode_every)),
-            tiny_decoder_mode="auto",
+            decode_every=str(decode_every),
+            tiny_decoder_mode="serial" if str(decode_every) == "auto" else "auto",
             tiny_decoder_channels_last=True,
-            cache_offload_mode=cache_offload_mode,
+            cache_offload_mode=effective_offload,
             attn_kernel=attn_kernel,
             hardware_profile="auto",
             color_correction=bool(color_fix),
@@ -206,8 +213,115 @@ def _upscale_video_flashvsr_plus(
     _ensure_flashvsr_on_path(repo_dir)
     from inference import InferenceRequest
 
+    try:
+        from inference.fast import infer_fast
+        has_fast = True
+    except ImportError:
+        infer_fast = None
+        has_fast = False
+
     in_w, in_h, fps, _ = _probe_video(src_path)
     out_w, out_h = _compute_flashvsr_dims(in_w, in_h, scale)
+
+    if has_fast and infer_fast is not None:
+        # Fast PR #3 path: zero temp MP4s, resident CUDA buffers, GPU bicubic,
+        # Triton wavelet color-fix, and direct pipe into NVENC with lossless audio copy.
+        import numpy as np
+
+        cap = cv2.VideoCapture(str(src_path))
+        if not cap.isOpened():
+            raise RuntimeError(f"Cannot open video: {src_path}")
+
+        ffmpeg_cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}", "-r", f"{fps:.6f}",
+            "-i", "-",
+            "-i", str(src_path),
+            "-map", "0:v:0", "-map", "1:a:0?",
+            "-c:v", "h264_nvenc", "-preset", "p5", "-cq", str(crf), "-pix_fmt", "yuv420p",
+            "-c:a", "copy", "-movflags", "+faststart",
+            str(dst_path),
+        ]
+        proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+        assert proc.stdin is not None
+        used_kernel = attn_kernel
+
+        try:
+            while True:
+                buf = []
+                for _ in range(max(16, int(chunk_frames))):
+                    ok, bgr = cap.read()
+                    if not ok:
+                        break
+                    buf.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                if not buf:
+                    break
+                chunk_rgb8 = np.stack(buf, axis=0)
+                req = InferenceRequest(
+                    input_path=None,
+                    output_path=None,
+                    height=out_h,
+                    width=out_w,
+                    fps=fps,
+                )
+                try:
+                    pipe = _get_flashvsr_pipeline(
+                        mode=mode,
+                        attn_kernel=used_kernel,
+                        color_fix=color_fix,
+                        decode_every="auto",
+                        cache_offload_mode=cache_offload_mode,
+                        seed=seed,
+                    )
+                    res = infer_fast(
+                        pipe,
+                        req,
+                        rgb8=chunk_rgb8,
+                        tensor_resize=True,
+                        triton_wavelet=bool(color_fix),
+                        resident_budget_gib=8.0,
+                    )
+                except Exception as exc:
+                    if used_kernel != "sdpa":
+                        logger.warning("[CineVSR] Kernel '%s' failed (%s); falling back to 'sdpa'", used_kernel, exc)
+                        used_kernel = "sdpa"
+                        _clear_flashvsr_cache()
+                        pipe = _get_flashvsr_pipeline(
+                            mode=mode,
+                            attn_kernel=used_kernel,
+                            color_fix=color_fix,
+                            decode_every="auto",
+                            cache_offload_mode=cache_offload_mode,
+                            seed=seed,
+                        )
+                        res = infer_fast(
+                            pipe,
+                            req,
+                            rgb8=chunk_rgb8,
+                            tensor_resize=True,
+                            triton_wavelet=bool(color_fix),
+                            resident_budget_gib=8.0,
+                        )
+                    else:
+                        raise
+
+                proc.stdin.write(np.ascontiguousarray(res.frames_rgb8).tobytes())
+                del chunk_rgb8, res
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        finally:
+            cap.release()
+            proc.stdin.close()
+            ret = proc.wait()
+
+        if ret != 0:
+            raise RuntimeError(f"ffmpeg nvenc failed (rc={ret})")
+        if unload_after:
+            _clear_flashvsr_cache()
+        return
+
+    # Fallback path for stock FlashVSR_Plus without PR #3 inference.fast
     chunk_s = max(2.0, float(chunk_frames) / max(fps, 1.0))
 
     with tempfile.TemporaryDirectory(prefix="cinevsr_stream_") as td:
@@ -245,7 +359,7 @@ def _upscale_video_flashvsr_plus(
                     mode=mode,
                     attn_kernel=used_kernel,
                     color_fix=color_fix,
-                    decode_every=decode_every,
+                    decode_every=str(decode_every),
                     cache_offload_mode=cache_offload_mode,
                     seed=seed,
                 )
@@ -259,7 +373,7 @@ def _upscale_video_flashvsr_plus(
                         mode=mode,
                         attn_kernel=used_kernel,
                         color_fix=color_fix,
-                        decode_every=decode_every,
+                        decode_every=str(decode_every),
                         cache_offload_mode=cache_offload_mode,
                         seed=seed,
                     )
